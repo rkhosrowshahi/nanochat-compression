@@ -132,6 +132,21 @@ def samples_name(idx, p):
     return "uncompressed.jsonl" if p is None else f"{idx:02d}_{hashlib.sha1(p['key'].encode()).hexdigest()[:8]}.jsonl"
 
 
+def sample_record(task, s):
+    """One problem's outcome, for comparing models problem by problem: passed (by the metric the table reports: pass@k,
+    else acc_norm, acc, exact_match), the filter it was scored after (gsm8k logs every problem once per filter), and the
+    model's output: the generated text, or for multiple choice the index of the choice it scored highest."""
+    metric = next((m for m in s["metrics"] if m.startswith("pass")), None) or \
+        next((m for m in ("acc_norm", "acc", "exact_match") if m in s["metrics"]), s["metrics"][0])
+    rec = {"task": task, "doc_id": s["doc_id"], "filter": s.get("filter"), "passed": bool(s[metric])}
+    resps = s.get("filtered_resps") or []
+    if resps and isinstance(resps[0], (list, tuple)) and len(resps[0]) == 2 and isinstance(resps[0][0], float):
+        rec["choice"] = int(np.argmax([r[0] for r in resps]))  # loglikelihood of each choice
+    else:
+        rec["completion"] = s["resps"][0][0] if s["resps"] else None
+    return rec
+
+
 settings = {"tasks": shots, "limit": args.limit, "chat_template": args.chat_template, "selection": selection}
 os.makedirs(samples_dir, exist_ok=True)
 results = json.load(open(out_path)) if os.path.exists(out_path) else {"settings": settings, "results": {}}
@@ -194,11 +209,9 @@ if todo:
             json.dump(results, f, indent=2)
         os.replace(out_path + ".tmp", out_path)
         with open(os.path.join(samples_dir, entry["samples"]), "w", encoding="utf-8") as f:
-            for task, samples in out["samples"].items():
+            for task, samples in out["samples"].items():  # a group (mmlu) logs its subtasks
                 for s in samples:
-                    metric = next(m for m in s["metrics"] if "pass" in m) if any("pass" in m for m in s["metrics"]) else s["metrics"][0]
-                    f.write(json.dumps({"task": task, "doc_id": s["doc_id"], "passed": bool(s[metric]),
-                                        "completion": s["resps"][0][0] if s["resps"] else None}, ensure_ascii=False) + "\n")
+                    f.write(json.dumps(sample_record(task, s), ensure_ascii=False) + "\n")
         print(f"[{'uncompressed' if p is None else f'#{idx}'}] " + ", ".join(
             f"{t}: " + " ".join(f"{m}={v:.3f}" for m, v in r.items() if "stderr" not in m) for t, r in entry["benchmarks"].items())
             + f" | {entry['seconds']}s", flush=True)
@@ -206,7 +219,8 @@ if todo:
 # --- table: pass@1 (%) of every evaluated solution next to the uncompressed model
 
 TASK_NAMES = {"humaneval": "HumanEval", "humaneval_plus": "HumanEval+", "humaneval_instruct": "HumanEval (instruct)",
-              "mbpp": "MBPP", "mbpp_plus": "MBPP+", "mbpp_instruct": "MBPP (instruct)"}
+              "mbpp": "MBPP", "mbpp_plus": "MBPP+", "mbpp_instruct": "MBPP (instruct)", "mmlu": "MMLU",
+              "gsm8k": "GSM8K", "arc_challenge": "ARC-Challenge", "arc_easy": "ARC-Easy"}
 
 
 def score(entry, task):
@@ -234,13 +248,13 @@ if ref is not None:
                       f"{c['memory_mb'] * 1e6 / GiB:.2f} ({base['memory_mb'] / c['memory_mb']:.2f}x)", f"{c['bits_per_weight']:.2f}",
                       *[f"{x:.1f}" for x in accs], f"{np.mean(accs):.1f}",
                       f"{100 * np.mean(accs) / ref_avg:.1f}" if ref_avg else "-"])
-    notes = [f"pass@1 in percent, greedy decoding. Retained: the average as a percentage of the uncompressed model's. KLD: "
+    notes = [f"pass@1 (code) or accuracy (multiple choice, GSM8K), in percent; greedy decoding. Retained: the average as a percentage of the uncompressed model's. KLD: "
              f"mean KL divergence from the uncompressed model on the search's code calibration windows. TPOT: time per output "
              f"token from the run's latency table ({config['latency_table']['gpu']}), with the speedup; memory: the model as "
              f"loaded on the GPU (no KV cache), with the compression ratio.",
              "Standard errors of the uncompressed model: " + "; ".join(
                  f"{TASK_NAMES.get(t, t)} ±{score(ref, t)[2]:.1f}" for t in tasks) + "."]
-    md = "\n".join([f"# {a['model']}: coding benchmarks of the Pareto front ({args.run_dir}, {selection})", "",
+    md = "\n".join([f"# {a['model']}: benchmarks of the Pareto front ({args.run_dir}, {selection})", "",
                     "| " + " | ".join(header) + " |", "|" + "---|" * len(header),
                     *["| " + " | ".join(row) + " |" for row in table], "", *notes, ""])
     with open(os.path.join(out_dir, "benchmarks.md"), "w", encoding="utf-8") as f:
